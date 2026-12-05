@@ -101,6 +101,13 @@ log "build OK: $BIN"
 # ---------------------------------------------------------------------------
 # Shared install-set staging (binary + user unit + license)
 # ---------------------------------------------------------------------------
+# The plugin reports this version in `hyprctl plugin list`; a source
+# checkout without version.h builds as "dev".
+write_plugin_version() {  # $1 = directory holding the plugin's main.cpp
+  printf '#pragma once\n#define WAYRDP_VERSION "%s"\n' "$WAYRDP_VERSION" > "$1/version.h"
+  chmod 644 "$1/version.h"
+}
+
 stage_install_set() {  # $1 = destination root that receives usr/...
   local dest="$1"
   install -Dm755 "$BIN" "$dest/usr/bin/wayrdp"
@@ -118,6 +125,7 @@ stage_install_set() {  # $1 = destination root that receives usr/...
       "$dest/usr/share/wayrdp/plugins/hyprland-capture/main.cpp"
   install -Dm644 "$REPO_ROOT/plugins/hyprland-capture/Makefile" \
       "$dest/usr/share/wayrdp/plugins/hyprland-capture/Makefile"
+  write_plugin_version "$dest/usr/share/wayrdp/plugins/hyprland-capture"
 }
 
 # ---------------------------------------------------------------------------
@@ -141,6 +149,7 @@ build_tarball() {
       "$stage/$tar_root/share/wayrdp/plugins/hyprland-capture/main.cpp"
   install -Dm644 "$REPO_ROOT/plugins/hyprland-capture/Makefile" \
       "$stage/$tar_root/share/wayrdp/plugins/hyprland-capture/Makefile"
+  write_plugin_version "$stage/$tar_root/share/wayrdp/plugins/hyprland-capture"
 
   cat > "$stage/$tar_root/install.sh" <<'EOF'
 #!/usr/bin/env bash

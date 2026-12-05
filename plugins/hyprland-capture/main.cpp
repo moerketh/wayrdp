@@ -61,6 +61,15 @@
 #include <type_traits>
 #include <unordered_map>
 
+// The release packaging writes version.h next to this file; a source
+// checkout builds as "dev".
+#if __has_include("version.h")
+#include "version.h"
+#endif
+#ifndef WAYRDP_VERSION
+#define WAYRDP_VERSION "dev"
+#endif
+
 // Hyprland 0.57 changed the templated logger to take a source-location tag
 // before the format string, so the 0.56-style log(level, fmt, args...) calls
 // no longer compile. Format here and hand the logger a finished string
@@ -1039,8 +1048,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO pluginInit(HANDLE handle) {
 
     return {"wayrdp-capture",
             "Direct-render capture for wayrdp (skips ext-image-copy paint)",
-            "VMCreate",
-            "0.1"};
+            "wayrdp",
+            WAYRDP_VERSION};
 }
 
 APICALL EXPORT void pluginExit() {
