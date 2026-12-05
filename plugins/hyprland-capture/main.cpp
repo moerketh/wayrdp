@@ -26,6 +26,7 @@
 #include <hyprland/src/pointer/PointerManager.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/render/GLRenderer.hpp>
 #include <hyprland/src/render/gl/GLFramebuffer.hpp>
 #include <hyprland/src/version.h>
 
@@ -53,9 +54,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
+
+// Hyprland 0.57 changed the templated logger to take a source-location tag
+// before the format string, so the 0.56-style log(level, fmt, args...) calls
+// no longer compile. Format here and hand the logger a finished string
+// through its plain log(level, str) overload.
+template <typename... Args>
+static void wlog(Hyprutils::CLI::eLogLevel level, std::format_string<Args...> fmt, Args&&... args) {
+    const std::string msg = std::format(fmt, std::forward<Args>(args)...);
+    Log::logger->log(level, std::string_view{msg});
+}
 
 // ---------------------------------------------------------------------------
 // Config
@@ -295,7 +309,7 @@ static void onMonitorDestroy(PHLMONITOR m) {
     auto t = g_targets.find(m->m_name);
     if (t == g_targets.end())
         return;
-    Log::logger->log(Log::INFO,
+    wlog(Log::INFO,
                      "[wayrdp-capture] monitor {} destroyed; tearing down {} shm",
                      m->m_name, t->second.shmPath);
     shmTeardown(t->second);
@@ -322,7 +336,7 @@ static void shmTeardown(Target& t) {
 // returns the fd or -1.
 static int shmCreateOwned(const char* path) {
     if (!path || !*path) {
-        Log::logger->log(Log::ERR,
+        wlog(Log::ERR,
                          "[wayrdp-capture] no XDG_RUNTIME_DIR; nowhere to create the capture segment");
         return -1;
     }
@@ -330,7 +344,7 @@ static int shmCreateOwned(const char* path) {
     if (fd >= 0)
         return fd;
     if (errno != EEXIST) {
-        Log::logger->log(Log::ERR, "[wayrdp-capture] open {} failed: {}", path, strerror(errno));
+        wlog(Log::ERR, "[wayrdp-capture] open {} failed: {}", path, strerror(errno));
         return -1;
     }
     // Stale segment from a previous plugin run? Take it over so the new
@@ -345,7 +359,7 @@ static int shmCreateOwned(const char* path) {
     if (fd < 0 || fstat(fd, &st) < 0 || st.st_uid != getuid()) {
         if (fd >= 0)
             close(fd);
-        Log::logger->log(Log::ERR,
+        wlog(Log::ERR,
                          "[wayrdp-capture] segment {} exists and is not ours; refusing takeover",
                          path);
         return -1;
@@ -354,7 +368,7 @@ static int shmCreateOwned(const char* path) {
     unlink(path);
     fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0)
-        Log::logger->log(Log::ERR, "[wayrdp-capture] open {} failed: {}", path, strerror(errno));
+        wlog(Log::ERR, "[wayrdp-capture] open {} failed: {}", path, strerror(errno));
     return fd;
 }
 
@@ -402,7 +416,7 @@ static bool shmSetup(Target& t, uint32_t w, uint32_t h) {
     if (rc == 0)
         rc = posix_fallocate(fd, 0, (off_t)need);
     if (rc != 0) {
-        Log::logger->log(Log::ERR,
+        wlog(Log::ERR,
                          "[wayrdp-capture] allocating {} bytes for {} failed (runtime dir full?): {}",
                          need, t.shmPath, strerror(rc));
         close(fd);
@@ -414,7 +428,7 @@ static bool shmSetup(Target& t, uint32_t w, uint32_t h) {
     }
     void* p = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) {
-        Log::logger->log(Log::ERR, "[wayrdp-capture] mmap failed: {}", strerror(errno));
+        wlog(Log::ERR, "[wayrdp-capture] mmap failed: {}", strerror(errno));
         close(fd);
         unlink(t.shmPath);
         t.setupRetryAtMs = now + SETUP_RETRY_BACKOFF_MS;
@@ -443,7 +457,7 @@ static bool shmSetup(Target& t, uint32_t w, uint32_t h) {
     t.writeSlot      = 0;
     t.publishedSeq[0] = t.publishedSeq[1] = 0;
 
-    Log::logger->log(Log::INFO,
+    wlog(Log::INFO,
                      "[wayrdp-capture] shm setup {}x{} ({} bytes) on {}",
                      w, h, need, t.shmPath);
     return true;
@@ -475,7 +489,7 @@ static bool cursorShmSetup(Target& t) {
     if (rc == 0)
         rc = posix_fallocate(fd, 0, (off_t)CURSOR_SHM_SIZE);
     if (rc != 0) {
-        Log::logger->log(Log::ERR,
+        wlog(Log::ERR,
                          "[wayrdp-capture] cursor segment alloc failed (runtime dir full?): {}",
                          strerror(rc));
         close(fd);
@@ -484,7 +498,7 @@ static bool cursorShmSetup(Target& t) {
     }
     void* p = mmap(nullptr, CURSOR_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) {
-        Log::logger->log(Log::ERR, "[wayrdp-capture] cursor mmap failed: {}", strerror(errno));
+        wlog(Log::ERR, "[wayrdp-capture] cursor mmap failed: {}", strerror(errno));
         close(fd);
         unlink(t.curPath);
         return false;
@@ -579,11 +593,11 @@ static void sockSetup() {
         return;
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     if (fd < 0) {
-        Log::logger->log(Log::ERR, "[wayrdp-capture] socket failed: {}", strerror(errno));
+        wlog(Log::ERR, "[wayrdp-capture] socket failed: {}", strerror(errno));
         return;
     }
     g_sockFd = fd;
-    Log::logger->log(Log::INFO, "[wayrdp-capture] sock ready");
+    wlog(Log::INFO, "[wayrdp-capture] sock ready");
 }
 
 static void sockNotify(Target& t) {
@@ -633,15 +647,36 @@ static bool clientDrawsCursor(const PHLMONITOR& m) {
                .load(std::memory_order_acquire) == CURSOR_REQ_CLIENT;
 }
 
-typedef void (*RenderSwCursorsFn)(Pointer::CPointerManager*, PHLMONITOR, const Time::steady_tp&,
-                                  CRegion&, std::optional<Vector2D>, bool, bool);
-static void hkRenderSoftwareCursorsFor(Pointer::CPointerManager* self, PHLMONITOR m,
-                                       const Time::steady_tp& now, CRegion& damage,
+// The hooks below are found by NAME, so the compiler cannot check that their
+// parameter lists still match Hyprland's. A mismatch is undefined behaviour
+// inside the compositor: Hyprland 0.57 added a CRenderContext& parameter to
+// renderSoftwareCursorsFor and made endRender return SRenderResult, and the
+// 0.56 hooks crashed Hyprland on load. These asserts turn the next signature
+// change into a failed plugin build, which the installer reports and falls
+// back from, instead of a crashed desktop.
+static_assert(std::is_same_v<decltype(&Pointer::CPointerManager::renderSoftwareCursorsFor),
+                             void (Pointer::CPointerManager::*)(Render::CRenderContext&, PHLMONITOR,
+                                                                const Time::steady_tp&, CRegion&,
+                                                                std::optional<Vector2D>, bool, bool)>,
+              "CPointerManager::renderSoftwareCursorsFor changed; update hkRenderSoftwareCursorsFor");
+static_assert(std::is_same_v<decltype(&Pointer::CPointerManager::damageCursor),
+                             void (Pointer::CPointerManager::*)(PHLMONITOR, bool)>,
+              "CPointerManager::damageCursor changed; update hkDamageCursor");
+static_assert(std::is_same_v<decltype(&Render::GL::CHyprGLRenderer::endRender),
+                             Render::SRenderResult (Render::GL::CHyprGLRenderer::*)(
+                                 const std::function<void()>&)>,
+              "CHyprGLRenderer::endRender changed; update hkEndRender");
+
+typedef void (*RenderSwCursorsFn)(Pointer::CPointerManager*, Render::CRenderContext&, PHLMONITOR,
+                                  const Time::steady_tp&, CRegion&, std::optional<Vector2D>, bool,
+                                  bool);
+static void hkRenderSoftwareCursorsFor(Pointer::CPointerManager* self, Render::CRenderContext& ctx,
+                                       PHLMONITOR m, const Time::steady_tp& now, CRegion& damage,
                                        std::optional<Vector2D> overridePos,
                                        bool screencopy, bool forceRender) {
     if (!screencopy && clientDrawsCursor(m))
         return;
-    ((RenderSwCursorsFn)g_renderSwCursorsHook->m_original)(self, m, now, damage, overridePos,
+    ((RenderSwCursorsFn)g_renderSwCursorsHook->m_original)(self, ctx, m, now, damage, overridePos,
                                                             screencopy, forceRender);
 }
 
@@ -663,13 +698,13 @@ static CFunctionHook* hookPointerManager(const std::string& name, const void* de
         if (!f.demangled.starts_with("Pointer::CPointerManager::" + name + "("))
             continue;
         if (addr) {
-            Log::logger->log(Log::ERR, "[wayrdp-capture] {} is ambiguous; not hooking", name);
+            wlog(Log::ERR, "[wayrdp-capture] {} is ambiguous; not hooking", name);
             return nullptr;
         }
         addr = f.address;
     }
     if (!addr) {
-        Log::logger->log(Log::ERR, "[wayrdp-capture] CPointerManager::{} not found", name);
+        wlog(Log::ERR, "[wayrdp-capture] CPointerManager::{} not found", name);
         return nullptr;
     }
     auto* hook = HyprlandAPI::createFunctionHook(g_pHandle, addr, dest);
@@ -677,7 +712,7 @@ static CFunctionHook* hookPointerManager(const std::string& name, const void* de
         return hook;
     if (hook)
         HyprlandAPI::removeFunctionHook(g_pHandle, hook);
-    Log::logger->log(Log::ERR, "[wayrdp-capture] hooking CPointerManager::{} failed", name);
+    wlog(Log::ERR, "[wayrdp-capture] hooking CPointerManager::{} failed", name);
     return nullptr;
 }
 
@@ -734,7 +769,7 @@ static void onRenderPre(PHLMONITOR m) {
         g_pHyprRenderer->damageMonitor(m);
         if (client)
             onCursorChanged();
-        Log::logger->log(Log::INFO, "[wayrdp-capture] {}: cursor {}", m->m_name,
+        wlog(Log::INFO, "[wayrdp-capture] {}: cursor {}", m->m_name,
                          client ? "drawn by the client" : "painted");
     }
 }
@@ -761,7 +796,7 @@ static void captureFrame(const PHLMONITOR& mon, GLint readFb, const FrameRect* f
 // e2a: this frame's compositor damage. NOT from m_damage directly —
 // beginRender() (getBufferDamage + rotate) ran before RENDER_LAST_MOMENT
 // fires, so m_damage.m_current is already cleared here. The frame's
-// damage lives in the renderer's m_renderData.damage: it IS the value
+// damage lives in the render context's m_data.damage: it IS the value
 // beginRender pulled, clipped to monitor bounds by the damage ring —
 // except it is NOT capped at 8 rects (Hyprland caps getBufferDamage
 // output, but extra damage added to renderData.damage during the pass
@@ -775,8 +810,8 @@ static void captureFrame(const PHLMONITOR& mon, GLint readFb, const FrameRect* f
 // >8 collapse) → header publishes full-surface.
 static uint32_t collectDamage(FrameRect (&rects)[MAX_DAMAGE_RECTS]) {
     uint32_t nrects = 0;
-    if (g_pHyprRenderer->m_renderData.pMonitor == g_currentMon) {
-        const auto& dmg = g_pHyprRenderer->m_renderData.damage;
+    if (g_pHyprRenderer->context().m_data.pMonitor == g_currentMon) {
+        const auto& dmg = g_pHyprRenderer->context().m_data.damage;
         auto        boxes = dmg.getRects();
         if (boxes.size() <= MAX_DAMAGE_RECTS) {
             for (const auto& b : boxes) {
@@ -802,24 +837,27 @@ static void onRenderStage(eRenderStage stage) {
     if (g_endRenderHook) {
         g_pending.armed = true;
         g_pending.mon   = g_currentMon;
-        g_pending.fb    = glFbId(g_pHyprRenderer->m_renderData.outFB);
+        g_pending.fb    = glFbId(g_pHyprRenderer->context().m_data.outFB);
         return;
     }
     captureFrame(g_currentMon, -1, g_pending.rects, g_pending.nrects);
 }
 
-typedef void (*EndRenderFn)(void*, const std::function<void()>&);
-static void hkEndRender(void* self, const std::function<void()>& renderingDone) {
+// 0.57: endRender returns SRenderResult (a CRegion inside, so it comes back
+// through a hidden result pointer); the hook must return it unchanged.
+typedef Render::SRenderResult (*EndRenderFn)(void*, const std::function<void()>&);
+static Render::SRenderResult hkEndRender(void* self, const std::function<void()>& renderingDone) {
     // Only the endRender of the armed monitor's own render: any other
     // (screencopy, snapshot, another output) leaves the pending capture alone.
     const bool ours = g_pending.armed && g_pending.mon &&
-                      g_pHyprRenderer->m_renderData.pMonitor == g_pending.mon;
-    ((EndRenderFn)g_endRenderHook->m_original)(self, renderingDone);
+                      g_pHyprRenderer->context().m_data.pMonitor == g_pending.mon;
+    Render::SRenderResult result = ((EndRenderFn)g_endRenderHook->m_original)(self, renderingDone);
     if (!ours)
-        return;
+        return result;
     g_pending.armed = false;
     if (auto mon = g_pending.mon.lock())
         captureFrame(mon, g_pending.fb, g_pending.rects, g_pending.nrects);
+    return result;
 }
 
 static void installEndRenderHook() {
@@ -828,13 +866,13 @@ static void installEndRenderHook() {
         if (!f.demangled.starts_with("Render::GL::CHyprGLRenderer::endRender("))
             continue;
         if (addr) {
-            Log::logger->log(Log::ERR, "[wayrdp-capture] endRender is ambiguous; not hooking");
+            wlog(Log::ERR, "[wayrdp-capture] endRender is ambiguous; not hooking");
             return;
         }
         addr = f.address;
     }
     if (!addr) {
-        Log::logger->log(Log::ERR, "[wayrdp-capture] CHyprGLRenderer::endRender not found");
+        wlog(Log::ERR, "[wayrdp-capture] CHyprGLRenderer::endRender not found");
         return;
     }
     auto* hook = HyprlandAPI::createFunctionHook(g_pHandle, addr, (void*)&hkEndRender);
@@ -844,7 +882,7 @@ static void installEndRenderHook() {
     }
     if (hook)
         HyprlandAPI::removeFunctionHook(g_pHandle, hook);
-    Log::logger->log(Log::ERR, "[wayrdp-capture] hooking CHyprGLRenderer::endRender failed");
+    wlog(Log::ERR, "[wayrdp-capture] hooking CHyprGLRenderer::endRender failed");
 }
 
 static void captureFrame(const PHLMONITOR& mon, GLint readFb, const FrameRect* frameRects,
@@ -857,7 +895,7 @@ static void captureFrame(const PHLMONITOR& mon, GLint readFb, const FrameRect* f
     auto [it, fresh] = g_targets.try_emplace(mon->m_name, mon->m_name);
     Target& t = it->second;
     if (fresh)
-        Log::logger->log(Log::INFO,
+        wlog(Log::INFO,
                          "[wayrdp-capture] new target for monitor {}",
                          mon->m_name);
 
@@ -889,7 +927,7 @@ static void captureFrame(const PHLMONITOR& mon, GLint readFb, const FrameRect* f
                 .load(std::memory_order_acquire) < t.publishedSeq[bank]) {
         t.dropSlotBusy++;
         if (t.dropSlotBusy == 1 || t.dropSlotBusy % 600 == 0)
-            Log::logger->log(
+            wlog(
                 Log::WARN,
                 "[wayrdp-capture] bank busy on {}: reader still holds seq {}; "
                 "frame dropped (total {})",
@@ -944,7 +982,7 @@ static void captureFrame(const PHLMONITOR& mon, GLint readFb, const FrameRect* f
 
     g_frameSeq++;
     if (t.seq <= 2 || t.seq % 600 == 0) {
-        Log::logger->log(Log::INFO,
+        wlog(Log::INFO,
                          "[wayrdp-capture] frame #{} {}x{} on {} (drops={}, bank-busy={})",
                          t.seq, t.frameW, t.frameH,
                          mon->m_name, t.dropNoPeer, t.dropSlotBusy);
@@ -969,9 +1007,11 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO pluginInit(HANDLE handle) {
         // compositor*, which takes the whole login session down. Refuse to
         // load — Hyprland unloads us on the throw and ext-image-copy capture
         // remains as the fallback path.
-        throw std::runtime_error(
-            "[wayrdp-capture] Hyprland API hash mismatch; refusing to load "
-            "(rebuild the plugin against the installed Hyprland)");
+        throw std::runtime_error(std::format(
+            "[wayrdp-capture] built for Hyprland {} (API hash {}) but the running "
+            "Hyprland has API hash {}; refusing to load (rebuild the plugin against "
+            "the installed Hyprland)",
+            GIT_TAG, compiledAgainst, runtimeHash));
     }
 
     auto& bus = Event::bus();
@@ -980,7 +1020,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO pluginInit(HANDLE handle) {
         [](PHLMONITOR m) { onRenderPre(m); });
 
     g_onRenderStage = bus->m_events.render.stage.listen(
-        [](eRenderStage s) { onRenderStage(s); });
+        // 0.57: the stage arrives inside an event struct (with the monitor
+        // and, for mid-frame stages, the live render context).
+        [](const Event::SRenderStageEvent& e) { onRenderStage(e.stage); });
 
     g_onMonitorDestroy = bus->m_events.monitor.destroyMon.listen(
         [](PHLMONITOR m) { onMonitorDestroy(m); });
@@ -990,8 +1032,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO pluginInit(HANDLE handle) {
     if (g_cursorHooked)
         g_onCursorChanged = Pointer::mgr()->m_events.cursorChanged.listen([] { onCursorChanged(); });
 
-    Log::logger->log(Log::INFO, "[wayrdp-capture] loaded, targeting prefix={}, client cursor {}, readback {}",
-                     g_targetPrefix, g_cursorHooked ? "supported" : "unsupported",
+    wlog(Log::INFO, "[wayrdp-capture] loaded (built for Hyprland {}, API hash matches the running "
+                    "compositor), targeting prefix={}, client cursor {}, readback {}",
+                     GIT_TAG, g_targetPrefix, g_cursorHooked ? "supported" : "unsupported",
                      g_endRenderHook ? "after endRender" : "at RENDER_LAST_MOMENT (one swapchain cycle late)");
 
     return {"wayrdp-capture",
@@ -1001,7 +1044,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO pluginInit(HANDLE handle) {
 }
 
 APICALL EXPORT void pluginExit() {
-    Log::logger->log(Log::INFO,
+    wlog(Log::INFO,
                      "[wayrdp-capture] unloaded after {} frames",
                      g_frameSeq);
     g_onRenderStage      = {};

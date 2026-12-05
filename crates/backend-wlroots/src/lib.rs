@@ -2832,16 +2832,26 @@ fn pump_loop(
     // WAYRDP_CAPTURE=shm-plugin: read frames from the hyprland-capture
     // plugin's shm, skipping the protocol entirely (the plugin's glReadPixels
     // at RENDER_LAST_MOMENT is ~1ms vs Hyprland's 40-60ms fake repaint).
-    let use_shm_plugin = std::env::var("WAYRDP_CAPTURE")
-        .map(|v| v == "shm-plugin")
-        .unwrap_or(false);
+    let capture_env = std::env::var("WAYRDP_CAPTURE").ok();
+    let use_shm_plugin = capture_env.as_deref() == Some("shm-plugin");
 
     if !use_shm_plugin && (state.capture_mgr.is_none() || state.source_mgr.is_none()) {
         eprintln!("[backend-wlroots] ext-image-copy-capture unavailable; compositor lacks the staging protocol");
         return;
     }
-    if use_shm_plugin {
-        eprintln!("[backend-wlroots] capture mode: shm-plugin (wayrdp-capture Hyprland plugin)");
+    // Say which capture path this session uses, and why, every session: a
+    // plugin build that silently failed at install time otherwise left the
+    // slow fallback running with nothing in the journal to show for it.
+    match (use_shm_plugin, capture_env.as_deref()) {
+        (true, _) => eprintln!(
+            "[backend-wlroots] capture mode: shm-plugin (WAYRDP_CAPTURE=shm-plugin; frames come from              the wayrdp-capture Hyprland plugin, whose own load line in the Hyprland log names the              Hyprland version it was built for)"
+        ),
+        (false, None) => eprintln!(
+            "[backend-wlroots] capture mode: ext-image-copy (default: WAYRDP_CAPTURE unset).              Hyprland re-renders the output for every captured frame on this path;              WAYRDP_CAPTURE=shm-plugin with the wayrdp-capture plugin loaded is the faster one"
+        ),
+        (false, Some(other)) => eprintln!(
+            "[backend-wlroots] capture mode: ext-image-copy (WAYRDP_CAPTURE={other:?} is not              \"shm-plugin\"; using the default path)"
+        ),
     }
     // We claim the lease before touching outputs; any session that already
     // holds it is mid-teardown of the same output we're about to walk over.
@@ -2943,7 +2953,7 @@ fn pump_loop(
         }
     }
     eprintln!(
-        "[backend-wlroots] capture live on output @ {}x{} fmt {:?} (shm readback)",
+        "[backend-wlroots] capture live on output @ {}x{} fmt {:?} (ext-image-copy, shm readback)",
         state.frame_size.width, state.frame_size.height, fmt
     );
 

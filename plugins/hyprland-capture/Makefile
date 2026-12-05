@@ -1,8 +1,10 @@
 # wayrdp-capture Hyprland plugin
 #
-# Built against the running Hyprland on the guest (0.56.2 headers ship with
-# the package in /usr/include/hyprland). Compile *on the guest* because
-# Hyprland ships no stable C++ ABI — we must match its compiler.
+# Built against the running Hyprland on the guest (headers ship with the
+# package in /usr/include/hyprland). Compile *on the guest* because Hyprland
+# ships no stable C++ ABI — we must match its compiler. The source targets
+# Hyprland 0.57: 0.57 changed the logger, render-data and render-stage
+# event APIs, and 0.56 no longer builds.
 #
 # Hooks Hyprland's per-monitor RENDER_LAST_MOMENT on wayrdp-* headless
 # outputs and glReadPixels the painted framebuffer into a tmpfs segment
