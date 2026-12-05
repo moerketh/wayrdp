@@ -2317,25 +2317,80 @@ struct ShmFile {
     /// buffered mode, for pwrite()ing slot-release words back into the
     /// header region so the plugin knows a bank is free for reuse.
     file: std::fs::File,
+    /// Live `ShmSlotView`s per bank. Zero means the reader holds nothing
+    /// in that bank, so anything the plugin published there is either
+    /// released already or was skipped (see `release_skipped`).
+    live_views: [std::sync::atomic::AtomicUsize; 2],
+    /// Highest seq released per bank. Releases only move forward: a late
+    /// view drop must never lower a word that `release_skipped` raised, or
+    /// the plugin sees an older frame as still held and stalls again.
+    released: std::sync::Mutex<[u64; 2]>,
 }
 impl ShmFile {
+    fn new(mmap: memmap2::Mmap, dev: u64, ino: u64, ctime: i64, file: std::fs::File) -> Self {
+        Self {
+            mmap,
+            dev,
+            ino,
+            ctime,
+            file,
+            live_views: Default::default(),
+            released: std::sync::Mutex::new([0; 2]),
+        }
+    }
+
     /// e8: publish-to-plugin "reader released bank `slot` having consumed
     /// frame `seq`". The word lives in the shm itself (offset 160+8*slot)
     /// so it survives reader restarts; pwrite keeps the mmap read-only.
     /// ~1µs syscall per dropped frame view; only used in double-buffered
     /// mode (the v2 plugin never reuses a bank without this handshake).
+    /// Monotonic per bank: a seq at or below the last release is ignored.
     fn release(&self, slot: usize, seq: u64) {
-        if slot < 2 {
-            use std::os::unix::io::AsRawFd;
-            let bytes = seq.to_ne_bytes();
-            unsafe {
-                libc::pwrite(
-                    self.file.as_raw_fd(),
-                    bytes.as_ptr() as *const libc::c_void,
-                    8,
-                    (REL0_OFFSET + slot * 8) as libc::off_t,
-                );
-            }
+        if slot >= 2 {
+            return;
+        }
+        let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= released[slot] {
+            return;
+        }
+        released[slot] = seq;
+        self.write_release_word(slot, seq);
+    }
+
+    /// Attach stamp: both banks free, whatever a previous reader left. The
+    /// monotonic floor stays 0, so this session's first real release still
+    /// lands (lowering the word from MAX, as the handshake expects).
+    fn stamp_attach(&self) {
+        self.write_release_word(0, u64::MAX);
+        self.write_release_word(1, u64::MAX);
+    }
+
+    fn write_release_word(&self, slot: usize, seq: u64) {
+        use std::os::unix::io::AsRawFd;
+        let bytes = seq.to_ne_bytes();
+        unsafe {
+            libc::pwrite(
+                self.file.as_raw_fd(),
+                bytes.as_ptr() as *const libc::c_void,
+                8,
+                (REL0_OFFSET + slot * 8) as libc::off_t,
+            );
+        }
+    }
+
+    /// The reader just took frame `seq` from bank `slot`. The plugin
+    /// publishes into alternating banks and the reader only takes the
+    /// newest frame, so a frame published into the other bank before
+    /// `seq` that the reader never took would never be released: the
+    /// plugin retries that bank forever and drops every later frame
+    /// (opening a page in an Omarchy panel froze the session this way).
+    /// If no view of the other bank is alive, everything published there
+    /// is older than `seq` and unheld, so release it up to `seq - 1`.
+    fn release_skipped(&self, slot: usize, seq: u64) {
+        use std::sync::atomic::Ordering;
+        let other = slot ^ 1;
+        if seq > 0 && self.live_views[other].load(Ordering::Acquire) == 0 {
+            self.release(other, seq - 1);
         }
     }
 
@@ -2472,13 +2527,7 @@ impl ShmCapture {
         let double_buffered = hdr_size == Self::HDR_SIZE_V2 && mmap_len >= hdr_size + 2 * px;
         let dev = md.dev();
         let ino = md.ino();
-        let file = Arc::new(ShmFile {
-            mmap,
-            dev,
-            ino,
-            ctime: md.ctime(),
-            file: f,
-        });
+        let file = Arc::new(ShmFile::new(mmap, dev, ino, md.ctime(), f));
         if double_buffered {
             // Attach stamp: this (new) ShmCapture holds no views yet, so
             // both banks are free — and any words a previous reader left
@@ -2486,8 +2535,7 @@ impl ShmCapture {
             // next publishes. A bank's word only counts down when our views
             // drop (release(seq)); those are always > seqs the plugin has
             // since overwritten, so the handshake re-syncs within 2 frames.
-            file.release(0, u64::MAX);
-            file.release(1, u64::MAX);
+            file.stamp_attach();
         }
         Some(Self {
             width: w,
@@ -2584,7 +2632,8 @@ impl ShmCapture {
         // header (short reads torn ≤3 times). The bank written most
         // recently (hdr.active) is not being rewritten by the plugin while
         // we hold it — the plugin waits for our release(seq) pwrite before
-        // reusing a bank, and drops its own frame after a bounded wait.
+        // reusing a bank, dropping its frames meanwhile. A frame we skip is
+        // released by release_skipped, or that wait never ends.
         if self.double_buffered {
             let mut active = u32::MAX;
             let mut stable_seq = seq;
@@ -2617,6 +2666,8 @@ impl ShmCapture {
                 }]
             });
             let slot = active as usize;
+            self.file.live_views[slot].fetch_add(1, Ordering::AcqRel);
+            self.file.release_skipped(slot, stable_seq);
             return Some(Frame {
                 meta: FrameMeta {
                     size: Size {
@@ -2730,7 +2781,10 @@ impl std::ops::Deref for ShmSlotView {
 impl Drop for ShmSlotView {
     fn drop(&mut self) {
         // Handshake back to the plugin: bank `slot` consumed up to `seq`,
-        // free for reuse. pwrite into the shm header, ~1µs.
+        // free for reuse. pwrite into the shm header, ~1µs. The view count
+        // drops first: a concurrent release_skipped that then sees zero
+        // releases a higher seq, and release() ignores this lower one.
+        self.file.live_views[self.slot].fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         self.file.release(self.slot, self.seq);
     }
 }
@@ -4227,5 +4281,167 @@ mod tests {
         let img = super::cursor_image_from_shm(&px, size, Format::Xrgb8888, (-3, 0));
         assert_eq!(img.bgra, vec![1, 2, 3, 255]);
         assert_eq!((img.hot_x, img.hot_y), (0, 0));
+    }
+
+    /// Stand-in for the hyprland-capture plugin: a v2 double-buffered
+    /// segment in a temp file, published with the plugin's bank rule (a
+    /// bank is reused only once its release word reaches the seq last
+    /// published there; otherwise the frame is dropped and the same bank
+    /// is retried next frame).
+    struct FakePlugin {
+        path: std::path::PathBuf,
+        file: std::fs::File,
+        seq: u64,
+        write_slot: usize,
+        published: [u64; 2],
+    }
+
+    impl FakePlugin {
+        const W: u32 = 2;
+        const H: u32 = 2;
+
+        fn new(name: &str) -> Self {
+            use std::os::unix::fs::FileExt;
+            let path =
+                std::env::temp_dir().join(format!("wayrdp-test-{}-{}", name, std::process::id()));
+            let px = (Self::W * Self::H * 4) as usize;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            file.set_len((super::ShmCapture::HDR_SIZE_V2 + 2 * px) as u64)
+                .unwrap();
+            file.write_at(&super::ShmCapture::MAGIC.to_ne_bytes(), 0)
+                .unwrap();
+            file.write_at(&Self::W.to_ne_bytes(), 4).unwrap();
+            file.write_at(&Self::H.to_ne_bytes(), 8).unwrap();
+            file.write_at(
+                &2u32.to_ne_bytes(),
+                super::ShmCapture::VERSION_OFFSET as u64,
+            )
+            .unwrap();
+            Self {
+                path,
+                file,
+                seq: 0,
+                write_slot: 0,
+                published: [0; 2],
+            }
+        }
+
+        fn released(&self, bank: usize) -> u64 {
+            use std::os::unix::fs::FileExt;
+            let mut b = [0u8; 8];
+            self.file
+                .read_at(&mut b, (super::REL0_OFFSET + bank * 8) as u64)
+                .unwrap();
+            u64::from_ne_bytes(b)
+        }
+
+        /// Returns false when the plugin had to drop the frame (bank busy).
+        fn publish(&mut self) -> bool {
+            use std::os::unix::fs::FileExt;
+            let bank = self.write_slot;
+            if self.published[bank] != 0 && self.released(bank) < self.published[bank] {
+                return false;
+            }
+            self.write_slot ^= 1;
+            self.seq += 2;
+            self.published[bank] = self.seq;
+            self.file
+                .write_at(
+                    &(bank as u32).to_ne_bytes(),
+                    super::ShmCapture::ACTIVE_OFFSET as u64,
+                )
+                .unwrap();
+            self.file
+                .write_at(
+                    &self.seq.to_ne_bytes(),
+                    super::ShmCapture::SEQ_OFFSET as u64,
+                )
+                .unwrap();
+            true
+        }
+    }
+
+    impl Drop for FakePlugin {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn skipped_frame_does_not_stall_the_plugin() {
+        // Two frames published between reads (a panel animation at 120 Hz):
+        // the reader takes only the newest, so the older one, in the other
+        // bank, was never viewed and never released. The plugin then
+        // dropped every later frame retrying that bank, freezing the
+        // session until a reconnect.
+        let mut plugin = FakePlugin::new("skip");
+        let mut cap = super::ShmCapture::open(&plugin.path).expect("v2 segment opens");
+        assert!(cap.double_buffered);
+
+        // Steady state: one frame per bank, each read and released.
+        assert!(plugin.publish()); // seq 2, bank 0
+        drop(cap.poll_frame().expect("frame 2"));
+        assert!(plugin.publish()); // seq 4, bank 1
+        drop(cap.poll_frame().expect("frame 4"));
+
+        // Burst: seq 6 (bank 0) and seq 8 (bank 1) before the next read.
+        assert!(plugin.publish());
+        assert!(plugin.publish());
+        drop(cap.poll_frame().expect("frame 8"));
+
+        // Seq 6 was skipped; bank 0 must still be free for the next frame,
+        // and frames must keep flowing after that.
+        for n in 0..6 {
+            assert!(plugin.publish(), "publish {n} after the burst was dropped");
+            drop(cap.poll_frame().expect("frame after the burst"));
+        }
+    }
+
+    #[test]
+    fn held_frame_is_never_released_early() {
+        // The skip release must not free a bank the reader still holds:
+        // the plugin would overwrite pixels the encoder is reading.
+        let mut plugin = FakePlugin::new("held");
+        let mut cap = super::ShmCapture::open(&plugin.path).expect("v2 segment opens");
+
+        assert!(plugin.publish()); // seq 2, bank 0
+        drop(cap.poll_frame().expect("frame 2"));
+        assert!(plugin.publish()); // seq 4, bank 1
+        drop(cap.poll_frame().expect("frame 4"));
+
+        assert!(plugin.publish()); // seq 6, bank 0
+        let held = cap.poll_frame().expect("frame 6");
+        assert!(plugin.publish()); // seq 8, bank 1
+        let newer = cap.poll_frame().expect("frame 8");
+
+        assert!(
+            plugin.released(0) < 6,
+            "bank 0 still holds frame 6 and must stay busy, word {}",
+            plugin.released(0)
+        );
+        assert!(!plugin.publish(), "the plugin must not reuse a held bank");
+
+        drop(held);
+        assert_eq!(plugin.released(0), 6);
+        drop(newer);
+        assert!(plugin.publish(), "bank 0 is free once frame 6 is dropped");
+    }
+
+    #[test]
+    fn late_drop_never_lowers_a_release() {
+        // A view dropped after the skip release raised its bank's word
+        // must not pull it back down.
+        let mut plugin = FakePlugin::new("late");
+        let cap = super::ShmCapture::open(&plugin.path).expect("v2 segment opens");
+        assert!(plugin.publish());
+        cap.file.release(0, 9);
+        cap.file.release(0, 4);
+        assert_eq!(plugin.released(0), 9);
     }
 }

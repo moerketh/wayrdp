@@ -924,8 +924,10 @@ static void captureFrame(const PHLMONITOR& mon, GLint readFb, const FrameRect* f
     //   no reader yet   – words stay 0; after the first pair of publishes
     //                     everything drops until a reader attaches (attach
     //                     stamps both words UINT64_MAX = "nothing held");
-    //   reader died     – held bank locks up, the other keeps cycling;
-    //                     reconnect self-heals via the same attach stamp.
+    //   reader died     – the busy bank is retried forever, so every frame
+    //                     drops; reconnect self-heals via the same attach
+    //                     stamp. A live reader that skips a frame must
+    //                     release it too (backend-wlroots release_skipped).
     auto* hdr  = reinterpret_cast<FrameHeader*>(t.shmPtr);
     auto* tail = reinterpret_cast<HdrTail*>(reinterpret_cast<char*>(t.shmPtr) +
                                             sizeof(FrameHeader));
