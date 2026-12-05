@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use capture_pipewire::capture::{self, Command, CommandTx};
+use capture_pipewire::capture::{self, Command, CommandTx, Offer};
 use capture_pipewire::health::{Action, Health, Observation, Sample};
 use desk_backend::resize::{sanitize, Coalescer};
 use desk_backend::Size;
@@ -162,7 +162,7 @@ impl Live {
         let node = self.owner.node;
         let _ = self.capture.send(Command::Connect {
             node,
-            size: Some(size),
+            offer: Offer::Exact(size),
         });
         self.health.observe(Observation::Connected(now));
         self.health
@@ -357,7 +357,7 @@ async fn session(s: Session) {
             }
             ev = capture_events.recv() => {
                 let action = match ev {
-                    Some(capture::Event::Frame { sample, at }) => {
+                    Some(capture::Event::Frame { sample, at, .. }) => {
                         if first_frame {
                             first_frame = false;
                             eprintln!(

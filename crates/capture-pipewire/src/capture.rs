@@ -14,11 +14,15 @@
 //! - Use `chunk.stride`, never `width * 4`: padded strides exist.
 //! - Compositors send frames only on damage and may send empty (cursor-only)
 //!   buffers; both are normal.
-//! - Size: with [`Command::Connect`] `size: None` the producer picks it (KWin
-//!   sizes its own virtual output). With `Some(size)` the offer is exactly
-//!   that size, which is how a Mutter virtual monitor gets its size; a later
-//!   [`Command::Resize`] renegotiates. An unchanged size is never resent
-//!   (Mutter once crashed on that, mutter#1904).
+//! - Size: [`Offer::Exact`] offers exactly one size, which is how a Mutter
+//!   virtual monitor gets its size. [`Offer::Prefer`] accepts any size but
+//!   prefers one: KWin <= 6.7 streams a virtual output at its own fixed
+//!   size, while KWin 6.8 offers a range and resizes the output to whatever
+//!   is negotiated, so the preferred size must be the client's (a fixed
+//!   1920x1080 default here made every 6.8 session 1920x1080: black screen
+//!   for any other client size). A later [`Command::Resize`] renegotiates
+//!   either kind. An unchanged size is never resent (Mutter once crashed on
+//!   that, mutter#1904).
 //!
 //! Commands arrive on a `pipewire::channel` attached to the loop, so they run
 //! on this thread. Health summaries go back to the session task on a tokio
@@ -40,15 +44,35 @@ use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Id};
 
 use crate::health::{sample_uniform, Sample, CONNECT_WINDOW};
 
+/// The video size offered to the producer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// Any size, preferring this one.
+    Prefer(Size),
+    /// Exactly this size.
+    Exact(Size),
+}
+
+impl Offer {
+    pub fn size(self) -> Size {
+        match self {
+            Offer::Prefer(s) | Offer::Exact(s) => s,
+        }
+    }
+
+    fn with_size(self, size: Size) -> Self {
+        match self {
+            Offer::Prefer(_) => Offer::Prefer(size),
+            Offer::Exact(_) => Offer::Exact(size),
+        }
+    }
+}
+
 pub enum Command {
-    /// (Re)connect to this node, dropping any current stream. `size: None`
-    /// accepts any size; `Some` offers exactly that size.
-    Connect {
-        node: u32,
-        size: Option<Size>,
-    },
-    /// Renegotiate a fixed-size stream to a new size (no-op when unchanged
-    /// or when the stream was connected with `size: None`).
+    /// (Re)connect to this node, dropping any current stream.
+    Connect { node: u32, offer: Offer },
+    /// Renegotiate the stream at a new size, keeping the kind of offer
+    /// (no-op when unchanged).
     Resize(Size),
     Disconnect,
     Shutdown,
@@ -68,8 +92,14 @@ pub struct Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// A frame was delivered; `sample` is the health sample (only computed
-    /// often inside the connect window, ~1/s after).
-    Frame { sample: Sample, at: Instant },
+    /// often inside the connect window, ~1/s after). `size` is what the
+    /// compositor actually delivered, which can differ from what was asked
+    /// for (KWin 6.8 creates virtual outputs at 1920x1080 regardless).
+    Frame {
+        sample: Sample,
+        at: Instant,
+        size: Size,
+    },
     /// The stream died while we expected it to stream.
     StreamLost(Instant),
 }
@@ -126,10 +156,11 @@ fn prop(key: u32, value: Value) -> Property {
 
 /// EnumFormat: BGRx/BGRA, 0–60 fps, any size or exactly `size`.
 /// Deliberately no modifier property (see the module docs).
-fn enum_format(size: Option<Size>) -> Vec<u8> {
+fn enum_format(offer: Offer) -> Vec<u8> {
     use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
     use spa::param::video::VideoFormat;
-    if let Some(size) = size {
+    let preferred = offer.size();
+    if let Offer::Exact(size) = offer {
         return pod_bytes(spa::pod::object!(
             spa::utils::SpaTypes::ObjectParamFormat,
             spa::param::ParamType::EnumFormat,
@@ -183,8 +214,8 @@ fn enum_format(size: Option<Size>) -> Vec<u8> {
             Range,
             Rectangle,
             spa::utils::Rectangle {
-                width: 1920,
-                height: 1080
+                width: preferred.width,
+                height: preferred.height
             },
             spa::utils::Rectangle {
                 width: 1,
@@ -323,8 +354,8 @@ impl StreamData {
 struct Active {
     stream: pw::stream::StreamRc,
     _listener: pw::stream::StreamListener<StreamData>,
-    /// The fixed size offered, `None` for "any size".
-    size: Option<Size>,
+    /// What was offered (and the size it named).
+    offer: Offer,
 }
 
 /// Spawn the capture thread. Idle until it receives [`Command::Connect`].
@@ -363,7 +394,7 @@ fn run(
     let active_cmd = active.clone();
     let tag = cfg.tag;
     let _attached = rx.attach(mainloop.loop_(), move |cmd| match cmd {
-        Command::Connect { node, size } => {
+        Command::Connect { node, offer } => {
             if let Some(old) = active_cmd.borrow_mut().take() {
                 let _ = old.stream.disconnect();
             }
@@ -371,7 +402,7 @@ fn run(
                 cfg,
                 &core,
                 node,
-                size,
+                offer,
                 frames.clone(),
                 wake.clone(),
                 events.clone(),
@@ -390,10 +421,11 @@ fn run(
         Command::Resize(size) => {
             let mut guard = active_cmd.borrow_mut();
             let Some(a) = guard.as_mut() else { return };
-            if a.size.is_none() || a.size == Some(size) {
+            if a.offer.size() == size {
                 return;
             }
-            let format = enum_format(Some(size));
+            let offer = a.offer.with_size(size);
+            let format = enum_format(offer);
             let mut params = [Pod::from_bytes(&format).expect("valid EnumFormat pod")];
             match a.stream.update_params(&mut params) {
                 Ok(()) => {
@@ -401,7 +433,7 @@ fn run(
                         "{tag} capture: renegotiating {}x{}",
                         size.width, size.height
                     );
-                    a.size = Some(size);
+                    a.offer = offer;
                 }
                 Err(e) => eprintln!("{tag} capture: resize renegotiation failed: {e}"),
             }
@@ -427,7 +459,7 @@ fn connect(
     cfg: Config,
     core: &pw::core::CoreRc,
     node: u32,
-    size: Option<Size>,
+    offer: Offer,
     frames: FrameTx,
     wake: Option<FrameWake>,
     events: EventTx,
@@ -497,7 +529,7 @@ fn connect(
         .process(process)
         .register()?;
 
-    let format = enum_format(size);
+    let format = enum_format(offer);
     let mut params = [Pod::from_bytes(&format).expect("valid EnumFormat pod")];
     stream.connect(
         spa::utils::Direction::Input,
@@ -508,7 +540,7 @@ fn connect(
     Ok(Active {
         stream,
         _listener: listener,
-        size,
+        offer,
     })
 }
 
@@ -594,7 +626,11 @@ fn process(stream: &pw::stream::Stream, d: &mut StreamData) {
     if let Some(w) = &d.wake {
         w();
     }
-    let _ = d.events.send(Event::Frame { sample, at: now });
+    let _ = d.events.send(Event::Frame {
+        sample,
+        at: now,
+        size: Size { width, height },
+    });
     d.log_stats(now);
 }
 
@@ -644,12 +680,12 @@ mod tests {
 
     #[test]
     fn format_and_buffer_pods_serialize() {
-        assert!(Pod::from_bytes(&enum_format(None)).is_some());
-        let fixed = Size {
+        let size = Size {
             width: 1280,
             height: 800,
         };
-        assert!(Pod::from_bytes(&enum_format(Some(fixed))).is_some());
+        assert!(Pod::from_bytes(&enum_format(Offer::Prefer(size))).is_some());
+        assert!(Pod::from_bytes(&enum_format(Offer::Exact(size))).is_some());
         for p in buffer_params() {
             assert!(Pod::from_bytes(&p).is_some());
         }

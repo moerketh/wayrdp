@@ -24,7 +24,7 @@ use hyperv_rdp_extras::session::{
 };
 use tokio::sync::{mpsc::UnboundedReceiver, Notify};
 
-use crate::capture::{self, Command, CommandTx};
+use crate::capture::{self, Command, CommandTx, Offer};
 use crate::health::{Action, Health, Observation, Sample};
 use crate::input::Input;
 use crate::recovery::KSCREEN_NAME;
@@ -38,6 +38,13 @@ pub const OUTPUT_NAME: &str = "wayrdp";
 /// that are the expected relayout, not a fault.
 const CREATE_SETTLE: Duration = Duration::from_millis(4_500);
 const TICK: Duration = Duration::from_millis(500);
+/// How long frames may arrive at a size other than the one we asked for
+/// before it counts as the compositor ignoring the size (a resize's own
+/// transition delivers a few old-size frames).
+const SIZE_MISMATCH_GRACE: Duration = Duration::from_secs(1);
+/// Re-applications of an ignored size per session; past this the session
+/// keeps streaming (rdp-core drops the mismatched frames) and says so.
+const MAX_SIZE_REASSERTS: u32 = 3;
 /// Wait for a previous session's teardown (vmconnect reconnects arrive
 /// while the old peer is still tearing down — the normal case).
 const LEASE_WAIT: Duration = Duration::from_secs(20);
@@ -132,9 +139,7 @@ async fn create(mgr: &VirtualOutputManager, size: Size) -> Option<u32> {
                 );
                 if format!("{e:#}").contains("zkde_screencast") {
                     eprintln!(
-                        "[backend-kde] session: KWin did not offer zkde_screencast_unstable_v1; \
-                         on KWin builds that check X-KDE-Wayland-Interfaces the binary needs a \
-                         desktop file granting it (see packaging/desktop/wayrdp.desktop)"
+                        "[backend-kde] session: KWin did not offer zkde_screencast_unstable_v1; on KWin builds that check X-KDE-Wayland-Interfaces the binary needs a desktop file granting it (see packaging/desktop/wayrdp.desktop)"
                     );
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -151,12 +156,21 @@ struct Live {
     coalescer: Coalescer,
     /// `None` until the first in-place attempt says whether this KWin can.
     in_place: Option<bool>,
+    /// Since when frames have arrived at a size other than the requested.
+    mismatch_since: Option<Instant>,
+    size_reasserts: u32,
 }
 
 impl Live {
-    fn connected(&mut self, node: u32) {
+    /// Point capture at the output's node. The offer prefers the client's
+    /// size: KWin 6.8 resizes a virtual output to the negotiated stream size,
+    /// while older KWin streams it at its own fixed size either way.
+    fn connected(&mut self, node: u32, size: Size) {
         let now = Instant::now();
-        let _ = self.capture.send(Command::Connect { node, size: None });
+        let _ = self.capture.send(Command::Connect {
+            node,
+            offer: Offer::Prefer(size),
+        });
         self.health.observe(Observation::Connected(now));
         self.health
             .observe(Observation::LayoutSettled(now + CREATE_SETTLE));
@@ -165,7 +179,7 @@ impl Live {
     async fn recreate(&mut self, size: Size) -> bool {
         match create(&self.mgr, size).await {
             Some(node) => {
-                self.connected(node);
+                self.connected(node, size);
                 self.coalescer.applied(size);
                 true
             }
@@ -189,6 +203,10 @@ impl Live {
                 ModeChangeOutcome::Applied => {
                     self.in_place = Some(true);
                     self.coalescer.applied(size);
+                    // KWin 6.8 sizes the output from the stream, so the
+                    // stream's preferred size has to move along with it
+                    // (KWin <= 6.7 renegotiates on the mode change itself).
+                    let _ = self.capture.send(Command::Resize(size));
                     // Same node: the stream renegotiates its format.
                     let now = Instant::now();
                     self.health.observe(Observation::Connected(now));
@@ -198,8 +216,7 @@ impl Live {
                 // Stable per KWin version: don't ask again.
                 ModeChangeOutcome::NotAdvertised | ModeChangeOutcome::Unsupported(_) => {
                     eprintln!(
-                        "[backend-kde] session: in-place mode change unavailable ({outcome:?}); \
-                         resizes recreate the output"
+                        "[backend-kde] session: in-place mode change unavailable ({outcome:?}); resizes recreate the output"
                     );
                     self.in_place = Some(false);
                 }
@@ -209,6 +226,39 @@ impl Live {
             }
         }
         self.recreate(size).await
+    }
+
+    /// Compare a delivered frame size with the requested one and re-apply
+    /// the requested size when the compositor keeps ignoring it. `false` =
+    /// end the session.
+    async fn check_size(&mut self, size: Size, at: Instant) -> bool {
+        let want = self.coalescer.current();
+        if size == want {
+            self.mismatch_since = None;
+            return true;
+        }
+        // A resize is pending: its own transition, not a fault.
+        if self.coalescer.deadline().is_some() || self.size_reasserts > MAX_SIZE_REASSERTS {
+            return true;
+        }
+        let since = *self.mismatch_since.get_or_insert(at);
+        if at.saturating_duration_since(since) < SIZE_MISMATCH_GRACE {
+            return true;
+        }
+        self.mismatch_since = None;
+        self.size_reasserts += 1;
+        if self.size_reasserts > MAX_SIZE_REASSERTS {
+            eprintln!(
+                "[backend-kde] session: KWin still delivers {}x{} instead of {}x{} after {} attempts; giving up (frames of the wrong size are not sent: black screen)",
+                size.width, size.height, want.width, want.height, MAX_SIZE_REASSERTS
+            );
+            return true;
+        }
+        eprintln!(
+            "[backend-kde] session: KWin delivers {}x{} instead of the requested {}x{}; re-applying the size (attempt {}/{})",
+            size.width, size.height, want.width, want.height, self.size_reasserts, MAX_SIZE_REASSERTS
+        );
+        self.resize(want).await
     }
 
     /// Run one health action. `false` = end the session.
@@ -228,8 +278,7 @@ impl Live {
             }
             Action::StopHealing => {
                 eprintln!(
-                    "[backend-kde] health: desktop still blank after healing; giving up on heals \
-                     (streaming continues)"
+                    "[backend-kde] health: desktop still blank after healing; giving up on heals (streaming continues)"
                 );
                 true
             }
@@ -278,13 +327,15 @@ async fn session(s: Session) {
         health: Health::new(),
         coalescer: Coalescer::new(initial),
         in_place: None,
+        mismatch_since: None,
+        size_reasserts: 0,
     };
     let started = Instant::now();
     let Some(node) = create(&live.mgr, initial).await else {
         let _ = capture.send(Command::Shutdown);
         return;
     };
-    live.connected(node);
+    live.connected(node, initial);
     input.set_size(initial.width, initial.height);
     input.connect();
     let mut guard = OutputLayoutGuard::engage_with(cfg).await;
@@ -329,13 +380,23 @@ async fn session(s: Session) {
             }
             ev = capture_events.recv() => {
                 let action = match ev {
-                    Some(capture::Event::Frame { sample, at }) => {
+                    Some(capture::Event::Frame { sample, at, size }) => {
                         if first_frame {
                             first_frame = false;
                             eprintln!(
                                 "[backend-kde] capture: first frame {} ms after create",
                                 at.saturating_duration_since(started).as_millis()
                             );
+                        }
+                        // KWin 6.8 creates the virtual output at 1920x1080
+                        // whatever size stream_virtual_output asked for, and
+                        // rdp-core drops every frame that is not the
+                        // negotiated size: a black screen. Its drift
+                        // correction cannot help, because the coalescer
+                        // already believes the output is at that size.
+                        // Re-apply the size (in place on KWin >= 6.7).
+                        if !live.check_size(size, at).await {
+                            break;
                         }
                         // Transitions only (harness A7 greps "desktop content").
                         if sample != Sample::Skipped && Some(sample) != last_sample {

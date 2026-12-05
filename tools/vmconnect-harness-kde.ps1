@@ -20,6 +20,12 @@
 #   K4  output        - "session: live at" once; Virtual-wayrdp enabled and
 #                       every physical output disabled DURING the hold
 #   K5  first frame   - PipeWire delivered a frame
+#   K5b stream size   - PipeWire streams at the negotiated client size.
+#                       KWin 6.8 resizes a virtual output to the negotiated
+#                       stream size, and a fixed 1920x1080 stream preference
+#                       made every session 1080: EGFX clients (vmconnect)
+#                       then got a black screen while K5/A7 stayed green.
+#                       Use -Size 1920x1200 to cover it.
 #   A7  content       - health sampled a rendered (non-uniform) desktop
 #   K6  no give-up    - no "no usable stream" / lease refusal this run
 #   K2b input         - EIS connected (key delivery itself is not asserted:
@@ -55,7 +61,8 @@ param(
     [string]$GuestIp     = "",
     [string]$SshKey      = "$env:LOCALAPPDATA\VMCreate\ssh\vmcreate_ed25519",
     [string]$VmId        = "",
-    [switch]$SkipChurn
+    [switch]$SkipChurn,
+    [string]$Size        = ""        # WxH the prober requests (default: the prober's 800x600)
 )
 
 $ErrorActionPreference = "Stop"
@@ -85,10 +92,13 @@ function Verdict {
 }
 
 # "name enabled|disabled" per output, ANSI stripped.
+# KWin 6.8 virtual outputs cannot be disabled: kscreen-doctor prints
+# "disable unsupported" and no "enabled" line for them, so that counts as
+# enabled.
 # Layout differs across Plasma versions: older kscreen-doctor puts
 # "enabled" on the Output: line, 6.7 prints a UUID there and each attribute
 # on its own tab-indented line. Only the name ($3) is fixed.
-$LayoutCmd = 'kscreen-doctor -o 2>/dev/null | sed "s/\x1b\[[0-9;]*m//g" | awk ''function out() { if (name != "") print name, s } /^Output:/ { out(); name = $3; s = "disabled"; for (i = 4; i <= NF; i++) if ($i == "enabled") s = "enabled"; next } NF == 1 && $1 == "enabled" { s = "enabled" } END { out() }'''
+$LayoutCmd = 'kscreen-doctor -o 2>/dev/null | sed "s/\x1b\[[0-9;]*m//g" | awk ''function out() { if (name != "") print name, s } /^Output:/ { out(); name = $3; s = "disabled"; for (i = 4; i <= NF; i++) if ($i == "enabled") s = "enabled"; next } NF == 1 && $1 == "enabled" { s = "enabled" } $1 == "disable" && $2 == "unsupported" { s = "enabled" } END { out() }'''
 function Layout {
     $map = @{}
     foreach ($l in ((Guest $LayoutCmd) -split "`r?`n")) {
@@ -175,7 +185,7 @@ $mark = Mark
 $probeJob = Start-Job -ScriptBlock {
     $p = $args[0]; $rest = $args[1..($args.Count - 1)]
     & $p @rest 2>&1 | Out-String
-} -ArgumentList @($probe, $vmGuidStr, $rdpGuid, '--seconds', "$HoldSec", '--send-input', '--neg-ssl', '--right-click', "$RightClickSec")
+} -ArgumentList (@($probe, $vmGuidStr, $rdpGuid, '--seconds', "$HoldSec", '--send-input', '--neg-ssl', '--right-click', "$RightClickSec") + $(if ($Size) { @('--size', $Size) } else { @() }))
 $sawVirtual = $false; $sawGuarded = $false; $holdSamples = 0
 $deadline = (Get-Date).AddSeconds($HoldSec + 25)
 while ((Get-Date) -lt $deadline -and $probeJob.State -eq 'Running') {
@@ -201,6 +211,12 @@ $live = Count $trace 'session: live at'
 Assert "K4a-virtual-output-created" ($live -eq 1) "'session: live at' x$live"
 Assert "K4b-virtual-output-enabled" $sawVirtual "Virtual-wayrdp enabled in a hold sample ($holdSamples layout samples)"
 Assert "K4c-layout-guard-engaged" $sawGuarded "all physical outputs disabled while Virtual-wayrdp streamed"
+# The prober runs basic RDP (no EGFX), which sends frames of any size, so
+# the client-visible symptom cannot be seen here; the stream size can.
+$negotiated = ([regex]::Match($trace, 'peer_post_connect\] negotiated (\d+x\d+)')).Groups[1].Value
+$streamed = ([regex]::Match($trace, 'capture: format \S+ (\d+x\d+)')).Groups[1].Value
+$ignored = Count $trace 'KWin (still )?delivers \d+x\d+ instead'
+Assert "K5b-stream-size" ($negotiated -and $streamed -eq $negotiated -and $ignored -eq 0) "negotiated=$negotiated streamed=$streamed size re-applies=$ignored"
 Assert "K5-first-frame" ((Count $trace 'capture: first frame') -ge 1) "$(([regex]::Match($trace, 'capture: first frame[^\r\n]*')).Value)"
 $content = Count $trace 'health: desktop content Content'
 $blank = ([regex]::Matches($trace, 'health: desktop content Uniform\([A-Za-z]+\)') | ForEach-Object { $_.Value }) -join '; '
